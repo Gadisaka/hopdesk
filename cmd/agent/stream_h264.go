@@ -211,9 +211,12 @@ func findFFmpeg() string {
 	return ""
 }
 
-// ffmpegArgs builds the encoder command. high selects H.264 High profile
-// (sharper at the same bitrate) for viewers whose browser decodes it.
-func ffmpegArgs(w, h, fps int, pr preset, high bool, port int) []string {
+// ffmpegArgs builds the encoder command for inW×inH screen frames, sent at
+// w×h. ffmpeg does the resizing: far faster than doing it in Go, which
+// mattered on large screens (a 3440×1440 monitor managed only a few fps).
+// high selects H.264 High profile (sharper at the same bitrate) for
+// viewers whose browser decodes it.
+func ffmpegArgs(inW, inH, w, h, fps int, pr preset, high bool, port int) []string {
 	br := pr.bitrateFor(fps)
 	profile := "baseline"
 	if high {
@@ -221,8 +224,10 @@ func ffmpegArgs(w, h, fps int, pr preset, high bool, port int) []string {
 	}
 	a := []string{
 		"-hide_banner", "-loglevel", "error", "-nostdin",
-		"-f", "rawvideo", "-pix_fmt", "rgba", "-s", fmt.Sprintf("%dx%d", w, h),
+		"-f", "rawvideo", "-pix_fmt", "rgba", "-s", fmt.Sprintf("%dx%d", inW, inH),
 		"-use_wallclock_as_timestamps", "1", "-i", "pipe:0",
+		"-filter_threads", "4",
+		"-vf", fmt.Sprintf("scale=%d:%d:flags=bilinear", w, h), // also converts the colors for the encoder
 		"-an", "-fps_mode", "passthrough",
 		"-c:v", encName, "-pix_fmt", encoderPixFmt(encName),
 		"-g", strconv.Itoa(fps * 2), "-bf", "0",
@@ -314,11 +319,12 @@ func (t *tailBuffer) String() string {
 func encodeOnce(s *session) error {
 	set, ver := s.getSettings()
 	pr := presets[set.Quality]
-	img, err := captureFrame(set.Display, pr.maxW)
+	img, err := captureNative(set.Display)
 	if err != nil {
 		return err
 	}
-	w, h := img.Rect.Dx(), img.Rect.Dy()
+	inW, inH := img.Rect.Dx(), img.Rect.Dy()
+	w, h := scaledSize(inW, inH, pr.maxW)
 
 	conn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
 	if err != nil {
@@ -329,8 +335,8 @@ func encodeOnce(s *session) error {
 
 	ctx, cancel := context.WithCancel(s.ctx)
 	defer cancel()
-	cmd := ffmpegCmd(ctx, ffmpegArgs(w, h, set.FPS, pr, s.h264High, port)...)
-	log.Printf("session %s: encoding %dx%d at %d fps with %s", s.short(), w, h, set.FPS, encoderLabel(encName, encHW))
+	cmd := ffmpegCmd(ctx, ffmpegArgs(inW, inH, w, h, set.FPS, pr, s.h264High, port)...)
+	log.Printf("session %s: encoding %dx%d (screen %dx%d) at %d fps with %s", s.short(), w, h, inW, inH, set.FPS, encoderLabel(encName, encHW))
 	stderr := &tailBuffer{}
 	cmd.Stderr = stderr
 	stdin, err := cmd.StdinPipe()
@@ -395,11 +401,11 @@ loop:
 				result = errRestart
 				break loop
 			}
-			img, err := captureFrame(set.Display, pr.maxW)
+			img, err := captureNative(set.Display)
 			if err != nil {
 				continue
 			}
-			if img.Rect.Dx() != w || img.Rect.Dy() != h {
+			if img.Rect.Dx() != inW || img.Rect.Dy() != inH {
 				result = errRestart
 				break loop
 			}

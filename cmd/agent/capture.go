@@ -58,8 +58,41 @@ func displayBounds(d int) image.Rectangle {
 	return e.r
 }
 
+// scaledSize is the size to send a sw×sh screen at: at most maxW wide
+// (0 = native, up to 4K), with even dimensions (required by H.264).
+func scaledSize(sw, sh, maxW int) (int, int) {
+	w, h := sw, sh
+	if maxW <= 0 {
+		maxW = maxNativeWidth
+	}
+	if w > maxW {
+		h = h * maxW / w
+		w = maxW
+	}
+	return w &^ 1, h &^ 1
+}
+
+// captureNative grabs a display at its own size as a tightly packed RGBA
+// image. The H.264 path leaves resizing to ffmpeg, which is much faster.
+func captureNative(d int) (*image.RGBA, error) {
+	img, err := captureRect(displayBounds(d))
+	if err != nil {
+		return nil, err
+	}
+	w, h := img.Rect.Dx(), img.Rect.Dy()
+	if w < 2 || h < 2 {
+		return nil, fmt.Errorf("empty capture")
+	}
+	if img.Rect.Min != (image.Point{}) || img.Stride != 4*w {
+		dst := image.NewRGBA(image.Rect(0, 0, w, h))
+		draw.Draw(dst, dst.Rect, img, img.Rect.Min, draw.Src)
+		return dst, nil
+	}
+	return img, nil
+}
+
 // captureFrame grabs a display and returns a tightly packed RGBA image at
-// most maxW wide, with even dimensions (required by the H.264 encoder).
+// most maxW wide, with even dimensions. Used for JPEG frames.
 func captureFrame(d, maxW int) (*image.RGBA, error) {
 	img, err := captureRect(displayBounds(d))
 	if err != nil {
@@ -69,15 +102,7 @@ func captureFrame(d, maxW int) (*image.RGBA, error) {
 	if sw < 2 || sh < 2 {
 		return nil, fmt.Errorf("empty capture")
 	}
-	w, h := sw, sh
-	if maxW <= 0 {
-		maxW = maxNativeWidth
-	}
-	if w > maxW {
-		h = h * maxW / w
-		w = maxW
-	}
-	w, h = w&^1, h&^1
+	w, h := scaledSize(sw, sh, maxW)
 	if w != sw || h != sh {
 		dst := image.NewRGBA(image.Rect(0, 0, w, h))
 		// BiLinear keeps small text much crisper than ApproxBiLinear.

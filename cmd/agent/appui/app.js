@@ -175,7 +175,7 @@ function renderUpdate(u) {
     case 'error':
       title = "Couldn't check for updates"; sub = u.message || ''; kind = 'bad'; err = true; break;
     case 'current':
-      title = "You're up to date"; sub = 'HopDesk ' + u.current + (checked ? ' · checked ' + checked : ''); break;
+      title = "You're up to date"; sub = (u.message ? u.message + ' ' : '') + 'HopDesk ' + u.current + (checked ? ' · checked ' + checked : ''); break;
     default:
       title = 'HopDesk ' + u.current; sub = 'Not checked yet'; kind = 'off';
   }

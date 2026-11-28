@@ -180,14 +180,18 @@ func checkForUpdate(ctx context.Context) error {
 		setUpdate(func(s *updateState) {
 			s.State, s.Message, s.Checked = "error", "Couldn't check for updates: "+err.Error(), now
 			if errors.Is(err, errNoRelease) {
-				s.State, s.Message = "current", ""
+				// No release, or the newest one wasn't signed (the
+				// HOPDESK_UPDATE_KEY secret was missing when it was built).
+				s.State, s.Message = "current", "No signed update has been published yet."
 			}
 		})
 		return err
 	}
 	_, hasAsset := m.Assets[runtime.GOOS]
 	if !update.IsNewer(m.Version, version) || !hasAsset {
-		setUpdate(func(s *updateState) { s.State, s.Latest, s.Checked, s.NotesURL = "current", m.Version, now, "" })
+		setUpdate(func(s *updateState) {
+			s.State, s.Latest, s.Checked, s.NotesURL, s.Message = "current", m.Version, now, "", ""
+		})
 		upd.Lock()
 		upd.m = nil
 		upd.Unlock()

@@ -157,3 +157,18 @@ func TestHardwareEncodersGetLowLatencyOptions(t *testing.T) {
 		t.Error("wrong pixel formats")
 	}
 }
+
+func TestFFmpegDoesTheResizing(t *testing.T) {
+	if w, h := scaledSize(3440, 1440, 2560); w != 2560 || h != 1070 {
+		t.Errorf("ultrawide at High: %dx%d", w, h)
+	}
+	if w, h := scaledSize(1921, 1081, 0); w != 1920 || h != 1080 {
+		t.Errorf("odd native size must become even: %dx%d", w, h)
+	}
+	encName = "libx264"
+	defer func() { encName = "" }()
+	a := strings.Join(ffmpegArgs(3440, 1440, 2560, 1070, 30, presets["high"], true, 5004), " ")
+	if !strings.Contains(a, "-s 3440x1440") || !strings.Contains(a, "scale=2560:1070") {
+		t.Errorf("ffmpeg should get the full screen and resize it: %s", a)
+	}
+}
