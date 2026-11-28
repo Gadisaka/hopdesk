@@ -172,3 +172,30 @@ func TestFFmpegDoesTheResizing(t *testing.T) {
 		t.Errorf("ffmpeg should get the full screen and resize it: %s", a)
 	}
 }
+
+func TestGraphicsChipCaptureArgs(t *testing.T) {
+	encName = "h264_nvenc"
+	defer func() { encName = "" }()
+	pr := presets["high"]
+	gpu := strings.Join(ddArgs(1, "gpu", 2560, 1070, 30, pr, true, rtpSink(5004)), " ")
+	for _, want := range []string{"ddagrab=output_idx=1:framerate=30", "scale_d3d11=2560:1070:format=nv12", "-c:v h264_nvenc", "rtp://127.0.0.1:5004"} {
+		if !strings.Contains(gpu, want) {
+			t.Errorf("gpu mode: %q missing from %s", want, gpu)
+		}
+	}
+	if strings.Contains(gpu, "-pix_fmt") {
+		t.Errorf("frames stay on the graphics chip, so no -pix_fmt: %s", gpu)
+	}
+	dl := strings.Join(ddArgs(0, "download", 2560, 1070, 30, pr, true, rtpSink(5004)), " ")
+	if !strings.Contains(dl, "hwdownload,format=bgra,scale=2560:1070") || !strings.Contains(dl, "-pix_fmt yuv420p") && !strings.Contains(dl, "-pix_fmt nv12") {
+		t.Errorf("download mode: %s", dl)
+	}
+	encName = "h264_qsv"
+	q := strings.Join(ddArgs(0, "gpu", 1920, 1080, 30, pr, true, rtpSink(1)), " ")
+	if !strings.Contains(q, "hwmap=derive_device=qsv,format=qsv") {
+		t.Errorf("QSV needs its own frames: %s", q)
+	}
+	if m := ddModesFor("libx264"); len(m) != 1 || m[0] != "download" {
+		t.Errorf("software encoder modes: %v", m)
+	}
+}

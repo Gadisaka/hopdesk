@@ -12,3 +12,5 @@ import (
 func onInputDesktop(f func()) { f() }
 
 func captureRect(r image.Rectangle) (*image.RGBA, error) { return screenshot.CaptureRect(r) }
+
+func secureDesktopShowing() bool { return false }

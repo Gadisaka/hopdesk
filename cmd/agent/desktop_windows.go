@@ -12,6 +12,7 @@ package main
 import (
 	"image"
 	"runtime"
+	"strings"
 	"sync"
 	"time"
 	"unsafe"
@@ -111,4 +112,17 @@ func desktopName(h uintptr) string {
 		return ""
 	}
 	return windows.UTF16ToString(buf[:])
+}
+
+// secureDesktopShowing reports whether the login screen, lock screen or an
+// admin (UAC) prompt is showing. Only the service's worker can tell; a
+// normal HopDesk always gets false.
+func secureDesktopShowing() bool {
+	name := ""
+	onInputDesktop(func() {
+		followInputDesktop()
+		desk.checked = time.Now()
+		name = desk.name
+	})
+	return name != "" && !strings.EqualFold(name, "Default")
 }

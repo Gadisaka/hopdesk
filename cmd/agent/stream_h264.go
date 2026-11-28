@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"image"
 	"io"
 	"log"
 	"net"
@@ -217,32 +218,48 @@ func findFFmpeg() string {
 // high selects H.264 High profile (sharper at the same bitrate) for
 // viewers whose browser decodes it.
 func ffmpegArgs(inW, inH, w, h, fps int, pr preset, high bool, port int) []string {
-	br := pr.bitrateFor(fps)
-	profile := "baseline"
-	if high {
-		profile = "high"
-	}
 	a := []string{
 		"-hide_banner", "-loglevel", "error", "-nostdin",
 		"-f", "rawvideo", "-pix_fmt", "rgba", "-s", fmt.Sprintf("%dx%d", inW, inH),
 		"-use_wallclock_as_timestamps", "1", "-i", "pipe:0",
 		"-filter_threads", "4",
 		"-vf", fmt.Sprintf("scale=%d:%d:flags=bilinear", w, h), // also converts the colors for the encoder
-		"-an", "-fps_mode", "passthrough",
-		"-c:v", encName, "-pix_fmt", encoderPixFmt(encName),
-		"-g", strconv.Itoa(fps * 2), "-bf", "0",
-		"-b:v", strconv.Itoa(br), "-maxrate", strconv.Itoa(br), "-bufsize", strconv.Itoa(br * 2 / 3),
 	}
+	return append(a, encodeTail(fps, pr, high, true, rtpSink(port))...)
+}
+
+// rtpSink sends the encoded video to the local UDP socket.
+func rtpSink(port int) []string {
+	return []string{
+		// repeat SPS/PPS before every keyframe so the browser can always start decoding
+		"-bsf:v", "dump_extra=freq=keyframe",
+		"-f", "rtp", "-payload_type", "96",
+		fmt.Sprintf("rtp://127.0.0.1:%d?pkt_size=1200", port)}
+}
+
+// encodeTail is the encoder half of the command, shared by every capture
+// method. pixFmt is false when frames stay on the graphics chip (their
+// format is already set by the filter).
+func encodeTail(fps int, pr preset, high, pixFmt bool, sink []string) []string {
+	br := pr.bitrateFor(fps)
+	profile := "baseline"
+	if high {
+		profile = "high"
+	}
+	a := []string{"-an", "-fps_mode", "passthrough", "-c:v", encName}
+	if pixFmt {
+		a = append(a, "-pix_fmt", encoderPixFmt(encName))
+	}
+	a = append(a,
+		"-g", strconv.Itoa(fps*2), "-bf", "0",
+		"-b:v", strconv.Itoa(br), "-maxrate", strconv.Itoa(br), "-bufsize", strconv.Itoa(br*2/3),
+	)
 	if encName == "libx264" {
 		a = append(a, "-preset", pr.x264, "-tune", "zerolatency", "-profile:v", profile)
 	} else {
 		a = append(a, encoderOpts(encName, encHW, profile)...)
 	}
-	return append(a,
-		// repeat SPS/PPS before every keyframe so the browser can always start decoding
-		"-bsf:v", "dump_extra=freq=keyframe",
-		"-f", "rtp", "-payload_type", "96",
-		fmt.Sprintf("rtp://127.0.0.1:%d?pkt_size=1200", port))
+	return append(a, sink...)
 }
 
 // viewerDecodesHigh reports whether the viewer's offer lists H.264
@@ -319,11 +336,24 @@ func (t *tailBuffer) String() string {
 func encodeOnce(s *session) error {
 	set, ver := s.getSettings()
 	pr := presets[set.Quality]
-	img, err := captureNative(set.Display)
-	if err != nil {
-		return err
+	// Prefer capturing on the graphics chip (Windows, normal desktop).
+	mode := ""
+	var img *image.RGBA
+	var inW, inH int
+	if ddCanTry() && !secureDesktopShowing() {
+		b := displayBounds(set.Display)
+		inW, inH = b.Dx(), b.Dy()
+		w0, h0 := scaledSize(inW, inH, pr.maxW)
+		mode = ddPickMode(set.Display, w0, h0, set.FPS, pr, s.h264High)
 	}
-	inW, inH := img.Rect.Dx(), img.Rect.Dy()
+	if mode == "" {
+		var err error
+		img, err = captureNative(set.Display)
+		if err != nil {
+			return err
+		}
+		inW, inH = img.Rect.Dx(), img.Rect.Dy()
+	}
 	w, h := scaledSize(inW, inH, pr.maxW)
 
 	conn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
@@ -335,15 +365,28 @@ func encodeOnce(s *session) error {
 
 	ctx, cancel := context.WithCancel(s.ctx)
 	defer cancel()
-	cmd := ffmpegCmd(ctx, ffmpegArgs(inW, inH, w, h, set.FPS, pr, s.h264High, port)...)
-	log.Printf("session %s: encoding %dx%d (screen %dx%d) at %d fps with %s", s.short(), w, h, inW, inH, set.FPS, encoderLabel(encName, encHW))
+	var args []string
+	via := "standard capture"
+	if mode != "" {
+		args = ddArgs(set.Display, mode, w, h, set.FPS, pr, s.h264High, rtpSink(port))
+		via = "graphics-chip capture, " + mode
+	} else {
+		args = ffmpegArgs(inW, inH, w, h, set.FPS, pr, s.h264High, port)
+	}
+	cmd := ffmpegCmd(ctx, args...)
+	log.Printf("session %s: encoding %dx%d (screen %dx%d) at %d fps with %s, %s", s.short(), w, h, inW, inH, set.FPS, encoderLabel(encName, encHW), via)
 	stderr := &tailBuffer{}
 	cmd.Stderr = stderr
-	stdin, err := cmd.StdinPipe()
-	if err != nil {
-		conn.Close()
-		return err
+	var stdin io.WriteCloser = nopWriteCloser{}
+	if mode == "" {
+		p, err := cmd.StdinPipe()
+		if err != nil {
+			conn.Close()
+			return err
+		}
+		stdin = p
 	}
+	started := time.Now()
 	if err := cmd.Start(); err != nil {
 		conn.Close()
 		return err
@@ -378,10 +421,17 @@ func encodeOnce(s *session) error {
 		default: // encoder busy: drop this frame
 		}
 	}
-	offer(img.Pix)
+	if img != nil {
+		offer(img.Pix)
+	}
 
-	t := time.NewTicker(time.Second / time.Duration(set.FPS))
+	tick := time.Second / time.Duration(set.FPS)
+	if mode != "" {
+		tick = 500 * time.Millisecond // ffmpeg grabs frames itself; just watch for changes
+	}
+	t := time.NewTicker(tick)
 	defer t.Stop()
+	lastDDCheck := time.Now()
 	var result error
 loop:
 	for {
@@ -391,6 +441,10 @@ loop:
 			break loop
 		case err := <-exited:
 			result = fmt.Errorf("ffmpeg exited: %v", err)
+			if mode != "" && time.Since(started) < 5*time.Second {
+				ddMarkBad(strings.TrimSpace(stderr.String()))
+				result = errRestart
+			}
 			exited <- err
 			break loop
 		case err := <-writeErr:
@@ -400,6 +454,24 @@ loop:
 			if _, v := s.getSettings(); v != ver {
 				result = errRestart
 				break loop
+			}
+			if mode != "" {
+				if secureDesktopShowing() { // login screen or admin prompt: graphics-chip capture can't see it
+					result = errRestart
+					break loop
+				}
+				if b := displayBounds(set.Display); b.Dx() != inW || b.Dy() != inH {
+					result = errRestart
+					break loop
+				}
+				continue
+			}
+			if time.Since(lastDDCheck) > time.Second {
+				lastDDCheck = time.Now()
+				if ddCanTry() && !secureDesktopShowing() { // back on the normal desktop
+					result = errRestart
+					break loop
+				}
 			}
 			img, err := captureNative(set.Display)
 			if err != nil {
@@ -425,6 +497,12 @@ loop:
 	}
 	return result
 }
+
+// nopWriteCloser stands in for ffmpeg's stdin when it captures by itself.
+type nopWriteCloser struct{}
+
+func (nopWriteCloser) Write(p []byte) (int, error) { return len(p), nil }
+func (nopWriteCloser) Close() error                { return nil }
 
 // forwardRTP reads ffmpeg's RTP packets and writes them to the WebRTC track,
 // shifting sequence numbers and timestamps to continue the previous run.
