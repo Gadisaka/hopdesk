@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/pion/rtp"
@@ -163,7 +164,7 @@ func encoderOpts(codec string, hw bool, profile string) []string {
 	case "h264_videotoolbox":
 		return []string{"-realtime", "1", "-profile:v", profile, "-allow_sw", "1"}
 	case "h264_nvenc":
-		return []string{"-preset", "p2", "-tune", "ull", "-zerolatency", "1", "-rc", "cbr", "-profile:v", profile}
+		return []string{"-preset", "p2", "-tune", "ull", "-zerolatency", "1", "-delay", "0", "-rc", "cbr", "-profile:v", profile}
 	case "h264_qsv":
 		return []string{"-preset", "veryfast", "-look_ahead", "0", "-async_depth", "1", "-profile:v", profile}
 	case "h264_amf":
@@ -283,6 +284,7 @@ type rtpState struct {
 var errRestart = errors.New("restart encoder")
 
 func runH264(s *session) {
+	go s.runNet(s.ctx)
 	failures := 0
 	for s.ctx.Err() == nil {
 		start := time.Now()
@@ -335,7 +337,8 @@ func (t *tailBuffer) String() string {
 // the settings/resolution change (errRestart).
 func encodeOnce(s *session) error {
 	set, ver := s.getSettings()
-	pr := presets[set.Quality]
+	level := s.net.Level()
+	pr := s.net.preset(presets[set.Quality]) // the chosen quality, lowered while the connection is busy
 	// Prefer capturing on the graphics chip (Windows, normal desktop).
 	mode := ""
 	var img *image.RGBA
@@ -395,7 +398,7 @@ func encodeOnce(s *session) error {
 	s.rtp.needOffset = true
 	s.rtp.fps = set.FPS
 	fwdDone := make(chan error, 1)
-	go func() { fwdDone <- forwardRTP(conn, s.track, &s.rtp) }()
+	go func() { fwdDone <- forwardRTP(conn, s.track, &s.rtp, &s.net.sent) }()
 
 	exited := make(chan error, 1)
 	go func() { exited <- cmd.Wait() }()
@@ -451,7 +454,7 @@ loop:
 			result = fmt.Errorf("writing frames: %v", err)
 			break loop
 		case <-t.C:
-			if _, v := s.getSettings(); v != ver {
+			if _, v := s.getSettings(); v != ver || s.net.Level() != level {
 				result = errRestart
 				break loop
 			}
@@ -506,7 +509,7 @@ func (nopWriteCloser) Close() error                { return nil }
 
 // forwardRTP reads ffmpeg's RTP packets and writes them to the WebRTC track,
 // shifting sequence numbers and timestamps to continue the previous run.
-func forwardRTP(conn *net.UDPConn, track *webrtc.TrackLocalStaticRTP, st *rtpState) error {
+func forwardRTP(conn *net.UDPConn, track *webrtc.TrackLocalStaticRTP, st *rtpState, sent *atomic.Int64) error {
 	buf := make([]byte, 1600)
 	var sender *net.UDPAddr // ffmpeg's address; packets from anyone else are ignored
 	for {
@@ -536,6 +539,7 @@ func forwardRTP(conn *net.UDPConn, track *webrtc.TrackLocalStaticRTP, st *rtpSta
 		p.SequenceNumber += st.seqOff
 		p.Timestamp += st.tsOff
 		st.lastSeq, st.lastTS = p.SequenceNumber, p.Timestamp
+		sent.Add(int64(n))
 		if err := track.WriteRTP(&p); err != nil && errors.Is(err, io.ErrClosedPipe) {
 			return err
 		}

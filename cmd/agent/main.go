@@ -85,7 +85,7 @@ var presets = map[string]preset{
 // bitrateFor scales a preset's bitrate with the frame rate (more frames need more bits).
 func (p preset) bitrateFor(fps int) int {
 	b := p.bitrate * (fps + 30) / 60 // 30 fps -> 100%, 60 fps -> 150%, 15 fps -> 75%
-	return max(b, 500_000)
+	return max(b, minBitrate)
 }
 
 const maxNativeWidth = 3840
@@ -126,6 +126,7 @@ type session struct {
 	audio    *webrtc.TrackLocalStaticRTP // set when the viewer can receive sound
 	h264High bool                        // viewer's browser decodes H.264 High profile
 	rtp      rtpState                    // only touched by the single running H.264 forwarder
+	net      *netMon                     // connection quality, for adapting the video
 
 	closeOnce  sync.Once
 	lastActive atomic.Int64
@@ -489,7 +490,7 @@ func handleOffer(sig *sigConn, ice []webrtc.ICEServer, m proto.Msg) {
 		return
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	s := &session{id: m.Session, from: from, pc: pc, ctx: ctx, cancel: cancel, mode: "jpeg"}
+	s := &session{id: m.Session, from: from, pc: pc, ctx: ctx, cancel: cancel, mode: "jpeg", net: newNetMon()}
 	s.set = settings{Display: 0, Quality: "high", FPS: 30}
 	if *defDisplay >= 0 && *defDisplay < len(listDisplays()) {
 		s.set.Display = *defDisplay
@@ -575,12 +576,16 @@ func handleOffer(sig *sigConn, ice []webrtc.ICEServer, m proto.Msg) {
 				s.track = track
 				s.mode = "h264"
 				s.h264High = viewerDecodesHigh(m.SDP)
-				go func() { // read RTCP so pion's interceptors keep working
-					buf := make([]byte, 1500)
+				if enc := sender.GetParameters().Encodings; len(enc) > 0 {
+					s.net.videoSS = uint32(enc[0].SSRC)
+				}
+				go func() { // the browser's reports: how the connection is doing (also keeps pion's interceptors working)
 					for {
-						if _, _, err := sender.Read(buf); err != nil {
+						pkts, _, err := sender.ReadRTCP()
+						if err != nil {
 							return
 						}
+						s.net.onRTCP(pkts)
 					}
 				}()
 			}

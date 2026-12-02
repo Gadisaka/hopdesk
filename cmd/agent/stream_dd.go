@@ -107,7 +107,11 @@ func ddArgs(idx int, mode string, w, h, fps int, pr preset, high bool, sink []st
 // ddPickMode finds (and remembers) a graphics-chip capture mode that works
 // for this screen and encoder, or "" if none does.
 func ddPickMode(idx, w, h, fps int, pr preset, high bool) string {
-	key := fmt.Sprintf("%s|%d|%dx%d|%v", encName, idx, w, h, high)
+	// Remember the result by whether the picture is resized, not by its exact
+	// size: the adaptive quality changes the size, and re-testing each one
+	// would freeze the picture for a second every time.
+	scaled := w != displayBounds(idx).Dx()&^1
+	key := fmt.Sprintf("%s|%d|%v|%v", encName, idx, scaled, high)
 	dd.mu.Lock()
 	if dd.modes == nil {
 		dd.modes = map[string]string{}

@@ -29,6 +29,8 @@
   .crumb .device b { font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 220px; }
   .live-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--green); box-shadow: 0 0 0 3px var(--green-bg); flex: none; }
   #liveStatus { color: var(--fg-subtle); font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #netInfo { color: var(--fg-subtle); font-size: 12px; white-space: nowrap; font-variant-numeric: tabular-nums; margin-left: 8px; }
+  #netInfo.slow { color: var(--amber); }
   .spacer { flex: 1; }
   #controls { display: flex; align-items: center; gap: 8px; }
   #controls .divider { width: 1px; height: 20px; background: var(--border); margin: 0 4px; }
@@ -210,7 +212,7 @@
 
   @media (max-width: 960px) {
     #controls .label-hide { display: none; }
-    #liveStatus { display: none; }
+    #liveStatus, #netInfo { display: none; }
   }
   @media (max-width: 720px) {
     header { padding: 0 10px 0 14px; gap: 8px; }
@@ -247,6 +249,7 @@
     <span class="crumb-sep">/</span>
     <span class="device"><span class="live-dot"></span><b id="crumbName"></b></span>
     <span id="liveStatus"></span>
+    <span id="netInfo" hidden></span>
   </span>
   <span class="spacer"></span>
   <div id="controls" hidden>

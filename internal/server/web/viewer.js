@@ -193,6 +193,7 @@ function disconnect(keepStatus) {
   video.srcObject = null; video.hidden = true; canvas.hidden = true;
   audio.srcObject = null; audio.muted = true; soundOn = false; showSound(false);
   $('sasBtn').hidden = true;
+  $('netInfo').hidden = true;
   $('hint').hidden = false;
   $('login').hidden = false; $('controls').hidden = true; $('files').hidden = true;
   if (window.HopTouch) HopTouch.onDisconnected();
@@ -222,8 +223,27 @@ function onCtrl(m) {
     case 'hello': onHello(m); break;
     case 'clip': onRemoteClip(m.text); break;
     case 'ls': onLs(m); break;
+    case 'net': onNet(m); break;
     case 'bye': setStatus(m.reason === 'idle' ? 'Disconnected after a period without activity' : 'Disconnected by the device'); disconnect(true); break;
   }
+}
+
+// How the connection is doing, from the device every two seconds.
+function onNet(m) {
+  const el = $('netInfo');
+  const parts = [];
+  if (m.path) parts.push(m.path === 'relay' ? 'Relayed' : 'Direct');
+  if (m.rtt > 0) parts.push(m.rtt + ' ms');
+  parts.push((m.mbps || 0).toFixed(1) + ' Mbps');
+  el.textContent = parts.join(' · ');
+  const reduced = m.level > 1;
+  el.classList.toggle('slow', reduced);
+  el.title = (m.path === 'relay'
+    ? 'Going through the relay, because the two computers could not connect directly. That is slower. '
+    : 'Connected directly. ')
+    + (reduced ? 'The connection is busy, so the picture is sent smaller and at a lower bitrate until it clears.'
+               : 'Round trip time and video bitrate right now.');
+  el.hidden = false;
 }
 
 let helloSeen = false;
