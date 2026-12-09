@@ -35,6 +35,7 @@ On a Mac, allow **Screen Recording** and **Accessibility** for Terminal (or what
 | `-stun` | Google's public STUN | STUN server (`""` to disable) |
 | `-turn` + env `HOPDESK_TURN_SECRET` | none | TURN relay, with short-lived credentials (coturn `use-auth-secret`) |
 | `-turn-user`, `-turn-pass` | none | Static TURN credentials (prefer the secret) |
+| env `HOPDESK_CF_TURN_KEY_ID` + `HOPDESK_CF_TURN_TOKEN` | none | A [Cloudflare TURN key](https://developers.cloudflare.com/realtime/turn/) (Realtime → TURN Server). Agents relay through Cloudflare's network, which is close to almost everyone; viewers never get these credentials. Your own `-turn` relay stays as the fallback. `-turn` takes several comma-separated URLs (UDP, TCP and TLS) |
 | `-tls-cert`, `-tls-key` | none | Serve HTTPS/WSS directly |
 | `-behind-proxy` | off | Trust `X-Forwarded-*` from a proxy on the same machine (`tailscale serve`, Caddy) |
 | `-allow-origin` | none | Extra viewer address(es) to accept, if your proxy rewrites the host |

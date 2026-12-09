@@ -26,6 +26,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -41,10 +42,12 @@ type Config struct {
 	Addr        string // listen address, e.g. ":8080"
 	AgentKey    string // secret agents must present (16+ characters)
 	STUN        string // STUN URL, "" to disable
-	TURN        string // TURN URL (optional)
+	TURN        string // TURN URL, or several comma-separated (optional)
 	TURNSecret  string // coturn static-auth-secret for short-lived credentials
 	TURNUser    string // static TURN credentials (prefer TURNSecret)
 	TURNPass    string
+	CFTURNKeyID string // Cloudflare TURN key: relay for agents through Cloudflare (see cfturn.go)
+	CFTURNToken string
 	TLSCert     string // serve HTTPS when set
 	TLSKey      string
 	BehindProxy bool   // trust X-Forwarded-* from a proxy on this machine
@@ -197,8 +200,27 @@ func (l *limiter) badKey(ip string) {
 // ---- server ----
 
 type peer struct {
-	ws *websocket.Conn
-	mu sync.Mutex
+	ws   *websocket.Conn
+	mu   sync.Mutex
+	seen atomic.Int64 // when we last heard from it (unix ns): any message or pong
+}
+
+func (p *peer) heard() { p.seen.Store(time.Now().UnixNano()) }
+
+// answersPing pings the peer and reports whether it replies within wait.
+// A connection that died without closing (Wi-Fi dropped, laptop slept) still
+// looks open on this side until its read deadline, but it won't answer.
+func (p *peer) answersPing(wait time.Duration) bool {
+	sent := time.Now()
+	if err := p.ws.WriteControl(websocket.PingMessage, nil, sent.Add(wait)); err != nil {
+		return false
+	}
+	for deadline := sent.Add(wait); time.Now().Before(deadline); time.Sleep(50 * time.Millisecond) {
+		if p.seen.Load() >= sent.UnixNano() {
+			return true
+		}
+	}
+	return false
 }
 
 func (p *peer) send(m proto.Msg) error {
@@ -207,6 +229,9 @@ func (p *peer) send(m proto.Msg) error {
 	_ = p.ws.SetWriteDeadline(time.Now().Add(10 * time.Second))
 	return p.ws.WriteJSON(m)
 }
+
+// agentMaxConn: agents are asked to reconnect this often, for fresh relay credentials.
+var agentMaxConn = 20 * time.Hour
 
 // Server is a running signaling server.
 type Server struct {
@@ -217,6 +242,7 @@ type Server struct {
 	viewers  map[string]*peer // session -> viewer
 	lim      *limiter
 	upgrader websocket.Upgrader
+	cf       *cfTURN // nil unless a Cloudflare TURN key is configured
 }
 
 // originOK allows non-browser clients (agents send no Origin) and the viewer
@@ -243,26 +269,69 @@ func (s *Server) originOK(r *http.Request) bool {
 	return strings.EqualFold(u.Host, host)
 }
 
-func (s *Server) iceServers() []proto.ICEServer {
+// iceServers is what to use for connecting: STUN, and a relay for when the
+// two sides can't reach each other directly. forAgent is true for agents,
+// which have shown the agent key; viewers are anonymous.
+func (s *Server) iceServers(forAgent bool) []proto.ICEServer {
 	var out []proto.ICEServer
 	if s.cfg.STUN != "" {
 		out = append(out, proto.ICEServer{URLs: []string{s.cfg.STUN}})
 	}
+	own := s.ownTURN()
+	if s.cf != nil {
+		if forAgent {
+			if cf := s.cf.current(); cf != nil {
+				return append(out, cf...)
+			}
+			// Cloudflare unavailable right now: fall back to our own relay.
+		} else if own != nil {
+			// The agent's Cloudflare relay serves both sides. Viewers keep only
+			// our own TLS relay, for networks that block everything else; a
+			// second UDP relay could be picked instead of Cloudflare.
+			var tls []string
+			for _, u := range own.URLs {
+				if strings.HasPrefix(u, "turns:") {
+					tls = append(tls, u)
+				}
+			}
+			if len(tls) == 0 {
+				return out
+			}
+			own.URLs = tls
+		}
+	}
+	if own != nil {
+		out = append(out, *own)
+	}
+	return out
+}
+
+// ownTURN is our own relay (coturn, or the built-in one), or nil.
+func (s *Server) ownTURN() *proto.ICEServer {
 	s.turnMu.RLock()
 	turnURL, turnSecret := s.cfg.TURN, s.cfg.TURNSecret
 	s.turnMu.RUnlock()
-	if turnURL != "" {
-		user, pass := s.cfg.TURNUser, s.cfg.TURNPass
-		if turnSecret != "" {
-			// coturn "use-auth-secret": username = expiry, password = HMAC-SHA1(secret, username).
-			user = fmt.Sprintf("%d:hopdesk", time.Now().Add(time.Hour).Unix())
-			m := hmac.New(sha1.New, []byte(turnSecret))
-			m.Write([]byte(user))
-			pass = base64.StdEncoding.EncodeToString(m.Sum(nil))
-		}
-		out = append(out, proto.ICEServer{URLs: []string{turnURL}, Username: user, Credential: pass})
+	if turnURL == "" {
+		return nil
 	}
-	return out
+	user, pass := s.cfg.TURNUser, s.cfg.TURNPass
+	if turnSecret != "" {
+		// coturn "use-auth-secret": username = expiry, password = HMAC-SHA1(secret, username).
+		// The relay checks the expiry again whenever a session renews its
+		// relay slot, so it must outlast long sessions.
+		user = fmt.Sprintf("%d:hopdesk", time.Now().Add(24*time.Hour).Unix())
+		m := hmac.New(sha1.New, []byte(turnSecret))
+		m.Write([]byte(user))
+		pass = base64.StdEncoding.EncodeToString(m.Sum(nil))
+	}
+	// Several URLs, comma-separated, let a relay be offered over UDP, TCP and TLS.
+	var urls []string
+	for _, u := range strings.Split(turnURL, ",") {
+		if u = strings.TrimSpace(u); u != "" {
+			urls = append(urls, u)
+		}
+	}
+	return &proto.ICEServer{URLs: urls, Username: user, Credential: pass}
 }
 
 func randHex(n int) string {
@@ -290,9 +359,12 @@ func (s *Server) clientIP(r *http.Request) string {
 	return host
 }
 
-func keepAlive(ws *websocket.Conn, done <-chan struct{}) {
+func keepAlive(p *peer, done <-chan struct{}) {
+	ws := p.ws
+	p.heard()
 	_ = ws.SetReadDeadline(time.Now().Add(75 * time.Second))
 	ws.SetPongHandler(func(string) error {
+		p.heard()
 		return ws.SetReadDeadline(time.Now().Add(75 * time.Second))
 	})
 	go func() {
@@ -332,9 +404,9 @@ func (s *Server) serveWS(w http.ResponseWriter, r *http.Request) {
 	ws.SetReadLimit(64 << 10)
 	done := make(chan struct{})
 	defer close(done)
-	keepAlive(ws, done)
-
 	p := &peer{ws: ws}
+	keepAlive(p, done)
+
 	var first proto.Msg
 	if err := ws.ReadJSON(&first); err != nil {
 		return
@@ -365,8 +437,23 @@ func (s *Server) runAgent(p *peer, m proto.Msg, ip string) {
 		_ = p.send(proto.Msg{Type: "error", Message: "invalid id"})
 		return
 	}
+	// The name may still be held by this same device's previous connection,
+	// if that one dropped without closing. Then let the device straight back
+	// in instead of refusing it until the old connection times out (75 s).
+	// A connection that still answers is a real duplicate: refuse.
 	s.mu.Lock()
-	if _, taken := s.agents[id]; taken {
+	old := s.agents[id]
+	s.mu.Unlock()
+	if old != nil {
+		if old.answersPing(3 * time.Second) {
+			_ = p.send(proto.Msg{Type: "error", Message: "id already online"})
+			return
+		}
+		log.Printf("agent %q: previous connection stopped answering; replacing it", id)
+		_ = old.ws.Close()
+	}
+	s.mu.Lock()
+	if cur := s.agents[id]; cur != nil && cur != old { // another connection got in meanwhile
 		s.mu.Unlock()
 		_ = p.send(proto.Msg{Type: "error", Message: "id already online"})
 		return
@@ -376,21 +463,31 @@ func (s *Server) runAgent(p *peer, m proto.Msg, ip string) {
 	log.Printf("agent %q online (%s)", id, ip)
 	defer func() {
 		s.mu.Lock()
-		if s.agents[id] == p {
+		current := s.agents[id] == p
+		if current {
 			delete(s.agents, id)
 		}
 		s.mu.Unlock()
-		log.Printf("agent %q offline", id)
+		if current {
+			log.Printf("agent %q offline", id)
+		}
 	}()
 
-	if err := p.send(proto.Msg{Type: "registered", ICEServers: s.iceServers()}); err != nil {
+	if err := p.send(proto.Msg{Type: "registered", ICEServers: s.iceServers(true)}); err != nil {
 		return
 	}
+	// Relay credentials expire (Cloudflare's after 48 h, ours after 24 h).
+	// Agents that only read them when registering get fresh ones by
+	// reconnecting, which takes them a couple of seconds and doesn't touch
+	// sessions in progress. Newer agents also get them with every offer.
+	reconnect := time.AfterFunc(agentMaxConn, func() { _ = p.ws.Close() })
+	defer reconnect.Stop()
 	for {
 		var msg proto.Msg
 		if err := p.ws.ReadJSON(&msg); err != nil {
 			return
 		}
+		p.heard()
 		if msg.Type != "answer" && msg.Type != "error" {
 			continue
 		}
@@ -425,7 +522,7 @@ func (s *Server) runViewer(p *peer, m proto.Msg, ip string) {
 		delete(s.viewers, session)
 		s.mu.Unlock()
 	}()
-	if err := a.send(proto.Msg{Type: "offer", Session: session, SDP: m.SDP, From: ip}); err != nil {
+	if err := a.send(proto.Msg{Type: "offer", Session: session, SDP: m.SDP, From: ip, ICEServers: s.iceServers(true)}); err != nil {
 		_ = p.send(proto.Msg{Type: "error", Message: "could not reach device"})
 		return
 	}
@@ -465,6 +562,27 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 	}
 	s := &Server{cfg: cfg, agents: map[string]*peer{}, viewers: map[string]*peer{}, lim: newLimiter(ctx)}
 	s.upgrader = websocket.Upgrader{ReadBufferSize: 16 << 10, WriteBufferSize: 16 << 10, CheckOrigin: s.originOK}
+	if cfg.CFTURNKeyID != "" && cfg.CFTURNToken != "" {
+		s.cf = newCFTURN(cfg.CFTURNKeyID, cfg.CFTURNToken)
+		ready := s.cf.fetch(ctx)
+		if ready != nil {
+			log.Printf("Cloudflare relay: %v (agents use the own relay until it works; retrying every minute)", ready)
+		} else {
+			log.Printf("Cloudflare relay ready (for agents)")
+		}
+		go func() {
+			wait := cfRetry // first try failed: keep trying
+			if ready == nil {
+				wait = cfRefresh
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(wait):
+			}
+			s.cf.run(ctx)
+		}()
+	}
 	return s, nil
 }
 
@@ -478,7 +596,7 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("/config", securityHeaders(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Cache-Control", "no-store")
-		_ = json.NewEncoder(w).Encode(map[string]any{"iceServers": s.iceServers()})
+		_ = json.NewEncoder(w).Encode(map[string]any{"iceServers": s.iceServers(false)})
 	})))
 	return mux
 }

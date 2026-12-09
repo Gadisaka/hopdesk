@@ -24,7 +24,7 @@ func main() {
 	flag.StringVar(&c.Addr, "addr", ":8080", "listen address")
 	flag.StringVar(&c.AgentKey, "agent-key", "", "secret agents must present to register (better: env HOPDESK_AGENT_KEY; generated if empty)")
 	flag.StringVar(&c.STUN, "stun", server.DefaultSTUN, "STUN server URL (empty to disable)")
-	flag.StringVar(&c.TURN, "turn", "", "TURN server URL, e.g. turn:turn.example.com:3478 (optional)")
+	flag.StringVar(&c.TURN, "turn", "", "TURN server URL(s), comma-separated, e.g. turn:turn.example.com:3478?transport=udp,turns:turn.example.com:5349?transport=tcp (optional)")
 	flag.StringVar(&c.TURNSecret, "turn-secret", "", "coturn static-auth-secret, for short-lived TURN credentials (better: env HOPDESK_TURN_SECRET)")
 	flag.StringVar(&c.TURNUser, "turn-user", "", "static TURN username (prefer -turn-secret)")
 	flag.StringVar(&c.TURNPass, "turn-pass", "", "static TURN password (prefer -turn-secret)")
@@ -36,6 +36,8 @@ func main() {
 
 	secretFromEnv(&c.AgentKey, "agent-key", "HOPDESK_AGENT_KEY")
 	secretFromEnv(&c.TURNSecret, "turn-secret", "HOPDESK_TURN_SECRET")
+	// Cloudflare TURN key (Realtime > TURN Server in the Cloudflare dashboard): env only.
+	c.CFTURNKeyID, c.CFTURNToken = os.Getenv("HOPDESK_CF_TURN_KEY_ID"), os.Getenv("HOPDESK_CF_TURN_TOKEN")
 	if c.AgentKey == "" {
 		c.AgentKey = server.RandomKey()
 		fmt.Fprintf(os.Stderr, "\nNo agent key set. Generated one for this run (set HOPDESK_AGENT_KEY to keep it):\n  %s\n\n", c.AgentKey)
