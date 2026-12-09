@@ -2,14 +2,18 @@ package main
 
 // Adapting the video to the connection.
 //
-// The encoder used to send at a fixed bitrate (8 Mbps on High). On a link
-// slower than that, and especially through the relay (TURN over TLS, which
-// is TCP), the extra video piled up in buffers along the way, so the picture
-// fell further and further behind: seconds of lag, growing. Now the agent
-// watches the browser's receiver reports (round-trip time and packet loss),
-// steps the bitrate and size down as soon as a queue builds up, and steps
-// back up when the connection stays clear. The quality the viewer picks is
-// the ceiling.
+// The encoder used to send at a fixed bitrate however slow the link. On a
+// link slower than that, and especially through a relay, the extra video
+// piled up in buffers along the way, so the picture fell further and further
+// behind: seconds of lag, growing. Now the agent watches the browser's
+// receiver reports and reacts to a queue building up, as RustDesk does: the
+// round trip rising above its resting value. First the frame rate comes
+// down (each frame stays sharp), then the bitrate, and only at the lowest
+// levels the picture size. Steady packet loss on its own doesn't count: on
+// a lossy mobile link, sending less doesn't make the loss go away, it only
+// makes the picture blurrier. The quality the viewer picks is the ceiling.
+// Every step restarts the encoder (a short freeze), so steps are few, wait
+// for sustained trouble, and jump two at once when the queue is already huge.
 
 import (
 	"context"
@@ -24,15 +28,30 @@ import (
 	"github.com/pion/webrtc/v4"
 )
 
-// levels: share of the chosen quality's bitrate at each step down.
-var levels = []float64{1, 0.6, 0.35, 0.2, 0.12}
+// A level is a step down from the quality the viewer chose.
+type level struct {
+	bitrate float64 // share of the chosen bitrate
+	fps     int     // frame rate cap (0 = as chosen)
+	maxW    int     // picture width cap (0 = as chosen)
+}
+
+var levels = []level{
+	{1, 0, 0},
+	{0.8, 30, 0},
+	{0.65, 20, 0},
+	{0.5, 15, 1600},
+	{0.35, 10, 1280},
+	{0.2, 5, 960}, // for a very weak upload: a small, slow picture beats a frozen one
+}
 
 const (
 	minBitrate   = 250_000
-	startLevel   = 1 // start a little below the ceiling, climb once the link proves clear
-	firstUpWait  = 6 * time.Second
+	startLevel   = 0 // full chosen quality: the presets are modest, and a start below it would cost a restart
+	firstUpWait  = 10 * time.Second
 	maxUpWait    = 2 * time.Minute
-	stallTimeout = 4 * time.Second // no receiver report for this long: treat as congested
+	downAfter    = 3 * time.Second        // sustained queue before stepping down
+	hugeQueue    = 500 * time.Millisecond // a queue this long steps down two levels
+	stallTimeout = 4 * time.Second        // no receiver report for this long: treat as congested
 )
 
 // netSignal is what the receiver reports say about the connection right now.
@@ -75,10 +94,12 @@ func (a *adapter) update(now time.Time, sig netSignal) bool {
 	if sig.rtt > 0 && base > 0 {
 		queue = sig.rtt - base
 	}
-	congested := sig.loss > 0.10 ||
-		queue > max(200*time.Millisecond, base/2) ||
+	// Heavy loss counts only together with a growing queue; steady loss alone
+	// is the link's own, and sending less doesn't cure it.
+	congested := queue > max(150*time.Millisecond, base/2) ||
+		(sig.loss > 0.25 && queue > 50*time.Millisecond) ||
 		sig.sinceRR > stallTimeout
-	clear := !congested && sig.loss < 0.03 && queue < max(60*time.Millisecond, base/5) && sig.sinceRR < 2*time.Second
+	clear := !congested && queue < max(50*time.Millisecond, base/5) && sig.sinceRR < 2*time.Second
 
 	if congested {
 		a.clearSince = time.Time{}
@@ -96,12 +117,15 @@ func (a *adapter) update(now time.Time, sig netSignal) bool {
 		}
 	}
 
-	// Step down: congested for 2 s, and the last step down has had time to drain.
-	if congested && a.level < len(levels)-1 && now.Sub(a.congSince) >= 2*time.Second && now.After(a.drainUntil) {
+	// Step down: congested for a while, and the last step down has had time to drain.
+	if congested && a.level < len(levels)-1 && now.Sub(a.congSince) >= downAfter && now.After(a.drainUntil) {
 		if !a.lastUp.IsZero() && now.Sub(a.lastUp) < 15*time.Second {
 			a.upWait = min(a.upWait*2, maxUpWait) // that step up was too much: wait longer next time
 		}
 		a.level++
+		if queue > hugeQueue && a.level < len(levels)-1 {
+			a.level++ // far behind already: don't spend several freezes getting there
+		}
 		a.lastChange, a.congSince = now, time.Time{}
 		a.drainUntil = now.Add(min(8*time.Second, 3*time.Second+3*queue))
 		return true
@@ -143,32 +167,28 @@ func (m *netMon) Level() int { return int(m.lvl.Load()) }
 // preset returns the chosen quality scaled down to the current level.
 func (m *netMon) preset(p preset) preset { return scalePreset(p, m.Level()) }
 
-func scalePreset(p preset, level int) preset {
-	level = max(0, min(level, len(levels)-1))
-	if level == 0 {
-		return p
+// fps is the frame rate to run at: the viewer's choice, or less at a lower level.
+func (m *netMon) fps(chosen int) int { return levelFPS(chosen, m.Level()) }
+
+func clampLevel(l int) int { return max(0, min(l, len(levels)-1)) }
+
+func levelFPS(chosen, l int) int {
+	if c := levels[clampLevel(l)].fps; c > 0 && c < chosen {
+		return c
 	}
-	p.bitrate = max(minBitrate, int(float64(p.bitrate)*levels[level]))
-	if c := widthForBitrate(p.bitrate); c > 0 && (p.maxW == 0 || p.maxW > c) {
-		p.maxW = c
-	}
-	return p
+	return chosen
 }
 
-// widthForBitrate: fewer pixels at lower bitrates keep text readable
-// instead of smearing it. 0 = no extra limit.
-func widthForBitrate(br int) int {
-	switch {
-	case br >= 6_000_000:
-		return 0
-	case br >= 3_000_000:
-		return 1920
-	case br >= 1_500_000:
-		return 1600
-	case br >= 700_000:
-		return 1280
+func scalePreset(p preset, l int) preset {
+	lv := levels[clampLevel(l)]
+	if lv.bitrate == 1 && lv.maxW == 0 {
+		return p
 	}
-	return 960
+	p.bitrate = max(minBitrate, int(float64(p.bitrate)*lv.bitrate))
+	if lv.maxW > 0 && (p.maxW == 0 || p.maxW > lv.maxW) {
+		p.maxW = lv.maxW
+	}
+	return p
 }
 
 // ntpCompact is the middle 32 bits of the NTP time, as used in RTCP reports.

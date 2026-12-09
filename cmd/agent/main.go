@@ -76,10 +76,13 @@ type preset struct {
 }
 
 var presets = map[string]preset{
-	"low":    {1280, 55, 1_500_000, "superfast"},
-	"medium": {1920, 72, 4_000_000, "superfast"},
-	"high":   {2560, 85, 8_000_000, "veryfast"},
-	"ultra":  {0, 92, 16_000_000, "veryfast"},
+	// Bitrates are modest on purpose: desktop pictures compress well, and
+	// sending more than the link carries only builds a queue (lag). RustDesk
+	// sends about 2 Mbps at 1080p and 5 Mbps at 4K.
+	"low":    {1280, 55, 1_000_000, "superfast"},
+	"medium": {1920, 72, 2_500_000, "superfast"},
+	"high":   {2560, 85, 4_000_000, "veryfast"},
+	"ultra":  {0, 92, 8_000_000, "veryfast"},
 }
 
 // bitrateFor scales a preset's bitrate with the frame rate (more frames need more bits).
@@ -645,7 +648,11 @@ func runOnce() error {
 			log.Printf("online as %q", *agentID)
 			setStatus("online", "")
 		case "offer":
-			go handleOffer(sig, ice, m)
+			offerICE := ice
+			if len(m.ICEServers) > 0 { // fresh relay credentials with the offer (newer servers)
+				offerICE = toPionICE(m.ICEServers)
+			}
+			go handleOffer(sig, offerICE, m)
 		case "error":
 			return fmt.Errorf("server: %s", m.Message)
 		}

@@ -339,6 +339,7 @@ func encodeOnce(s *session) error {
 	set, ver := s.getSettings()
 	level := s.net.Level()
 	pr := s.net.preset(presets[set.Quality]) // the chosen quality, lowered while the connection is busy
+	fps := s.net.fps(set.FPS)
 	// Prefer capturing on the graphics chip (Windows, normal desktop).
 	mode := ""
 	var img *image.RGBA
@@ -347,7 +348,7 @@ func encodeOnce(s *session) error {
 		b := displayBounds(set.Display)
 		inW, inH = b.Dx(), b.Dy()
 		w0, h0 := scaledSize(inW, inH, pr.maxW)
-		mode = ddPickMode(set.Display, w0, h0, set.FPS, pr, s.h264High)
+		mode = ddPickMode(set.Display, w0, h0, fps, pr, s.h264High)
 	}
 	if mode == "" {
 		var err error
@@ -371,13 +372,13 @@ func encodeOnce(s *session) error {
 	var args []string
 	via := "standard capture"
 	if mode != "" {
-		args = ddArgs(set.Display, mode, w, h, set.FPS, pr, s.h264High, rtpSink(port))
+		args = ddArgs(set.Display, mode, w, h, fps, pr, s.h264High, rtpSink(port))
 		via = "graphics-chip capture, " + mode
 	} else {
-		args = ffmpegArgs(inW, inH, w, h, set.FPS, pr, s.h264High, port)
+		args = ffmpegArgs(inW, inH, w, h, fps, pr, s.h264High, port)
 	}
 	cmd := ffmpegCmd(ctx, args...)
-	log.Printf("session %s: encoding %dx%d (screen %dx%d) at %d fps with %s, %s", s.short(), w, h, inW, inH, set.FPS, encoderLabel(encName, encHW), via)
+	log.Printf("session %s: encoding %dx%d (screen %dx%d) at %d fps with %s, %s", s.short(), w, h, inW, inH, fps, encoderLabel(encName, encHW), via)
 	stderr := &tailBuffer{}
 	cmd.Stderr = stderr
 	var stdin io.WriteCloser = nopWriteCloser{}
@@ -396,7 +397,7 @@ func encodeOnce(s *session) error {
 	}
 
 	s.rtp.needOffset = true
-	s.rtp.fps = set.FPS
+	s.rtp.fps = fps
 	fwdDone := make(chan error, 1)
 	go func() { fwdDone <- forwardRTP(conn, s.track, &s.rtp, &s.net.sent) }()
 
@@ -428,7 +429,7 @@ func encodeOnce(s *session) error {
 		offer(img.Pix)
 	}
 
-	tick := time.Second / time.Duration(set.FPS)
+	tick := time.Second / time.Duration(fps)
 	if mode != "" {
 		tick = 500 * time.Millisecond // ffmpeg grabs frames itself; just watch for changes
 	}
